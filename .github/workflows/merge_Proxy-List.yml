@@ -1,0 +1,204 @@
+name: 合并代理节点并提交到 data 目录
+on:
+  workflow_dispatch:
+    inputs:
+      per_country_limit:
+        description: "变量1：每个国家保留的节点上限（在3个源之间平均选取）"
+        required: false
+        default: "40"
+      keep_countries:
+        description: '变量2：保留的国家及各自上限，例如 "美国,100|台湾,50|日本"（未写数字则用变量1；留空=保留所有国家）'
+        required: false
+        default: "美国,60|加拿大|澳大利亚|新西兰|英国|德国|中国|香港|台湾|新加坡|马来西亚|印度尼西亚"
+  schedule:
+    - cron: "0 0 * * 2,5" # 每周二周五0点自动运行
+      timezone: 'Asia/Shanghai'
+
+permissions:
+  contents: write
+
+env:
+  # 定时任务（无手动输入）时使用下面的默认值
+  DEFAULT_PER_COUNTRY_LIMIT: "40"                          # 变量1
+  DEFAULT_KEEP_COUNTRIES: "美国,60|加拿大|澳大利亚|新西兰|英国|德国|中国|香港|台湾|新加坡|马来西亚|印度尼西亚"       # 变量2
+  URL_SOCKS5: "https://raw.githubusercontent.com/EDT-Pages/Proxy-List/refs/heads/main/data/socks5.json"
+  URL_HTTP: "https://raw.githubusercontent.com/EDT-Pages/Proxy-List/refs/heads/main/data/http.json"
+  URL_HTTPS: "https://raw.githubusercontent.com/EDT-Pages/Proxy-List/refs/heads/main/data/https.json"
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 下载源文件到 data 目录（文件名不变）
+        run: |
+          mkdir -p data
+          curl -fsSL --retry 3 -o data/socks5.json "$URL_SOCKS5"
+          curl -fsSL --retry 3 -o data/http.json   "$URL_HTTP"
+          curl -fsSL --retry 3 -o data/https.json  "$URL_HTTPS"
+          ls -l data
+
+      - name: 筛选节点并转换为 Sub-Store 格式
+        env:
+          PER_COUNTRY_LIMIT: ${{ inputs.per_country_limit || env.DEFAULT_PER_COUNTRY_LIMIT }}
+          KEEP_COUNTRIES: ${{ github.event_name == 'workflow_dispatch' && inputs.keep_countries || env.DEFAULT_KEEP_COUNTRIES }}
+        run: |
+          cat > convert.py <<'PYEOF'
+          import json, os, re, sys
+          from collections import defaultdict
+          from urllib.parse import quote
+
+          SOURCES = ["data/socks5.json", "data/http.json", "data/https.json"]  # 3个源
+          OUT = "data/result.txt"
+
+          def norm_name(s):
+              """国家名归一化：中国台湾/中国香港/中国澳门 -> 台湾/香港/澳门"""
+              s = (s or "").strip()
+              s = re.sub(r"^中国(?=台湾|香港|澳门)", "", s)
+              return s
+
+          def flag(cc):
+              cc = (cc or "").upper()
+              if len(cc) != 2 or not cc.isalpha():
+                  return "🏳️"
+              return "".join(chr(0x1F1E6 + ord(c) - 65) for c in cc)
+
+          def parse_rules(text):
+              """'美国,100|台湾,50|日本' -> [('美国',100),('台湾',50),('日本',None)]"""
+              rules = []
+              text = (text or "").replace("，", ",").replace("｜", "|")
+              for part in text.split("|"):
+                  part = part.strip()
+                  if not part:
+                      continue
+                  if "," in part:
+                      name, num = part.split(",", 1)
+                      num = num.strip()
+                      rules.append((name.strip(), int(num) if num.isdigit() else None))
+                  else:
+                      rules.append((part, None))
+              return rules
+
+          def build_uri(item):
+              proto = (item.get("protocol") or "").lower()
+              raw = item.get("proxy") or ""
+              ip, port = item.get("ip"), item.get("port")
+              if not ip or not port:
+                  return None
+              # 保留原始链接中的账号密码（如 socks5://user:pass@ip:port）
+              m = re.match(r"^[a-z0-9]+://(?:([^@/]+)@)?", raw, re.I)
+              auth = (m.group(1) + "@") if (m and m.group(1)) else ""
+              host = f"[{ip}]" if ":" in str(ip) else str(ip)
+              return proto, f"{proto}://{auth}{host}:{port}"
+
+          def load():
+              """返回 {source_index: [node,...]}，同协议同ip端口去重"""
+              data, seen = [], set()
+              for idx, path in enumerate(SOURCES):
+                  nodes = []
+                  with open(path, encoding="utf-8") as f:
+                      arr = json.load(f)
+                  for it in arr:
+                      r = build_uri(it)
+                      if not r:
+                          continue
+                      proto, uri = r
+                      key = (proto, it["ip"], it["port"])
+                      if key in seen:
+                          continue
+                      seen.add(key)
+                      nodes.append({
+                          "uri": uri,
+                          "code": (it.get("country") or "").upper(),
+                          "cn": norm_name(it.get("country_cn")) or (it.get("country") or "未知"),
+                          "en": (it.get("country_en") or "").strip(),
+                      })
+                  data.append(nodes)
+                  print(f"{path}: {len(nodes)} 个节点")
+              return data
+
+          def pick_even(per_source, limit):
+              """在多个源之间轮流（round-robin）平均选取，直到达到 limit"""
+              res, pos = [], [0] * len(per_source)
+              while len(res) < limit:
+                  progressed = False
+                  for i, lst in enumerate(per_source):
+                      if pos[i] < len(lst) and len(res) < limit:
+                          res.append(lst[pos[i]])
+                          pos[i] += 1
+                          progressed = True
+                  if not progressed:
+                      break
+              return res
+
+          def main():
+              default_limit = int(os.environ.get("PER_COUNTRY_LIMIT") or 20)
+              rules = parse_rules(os.environ.get("KEEP_COUNTRIES", ""))
+              print(f"变量1(每国上限)={default_limit}  变量2={rules or '全部国家'}")
+
+              sources = load()
+              # country_cn -> [每个源的节点列表]
+              by_country = defaultdict(lambda: [[] for _ in sources])
+              meta = {}
+              for si, nodes in enumerate(sources):
+                  for n in nodes:
+                      by_country[n["cn"]][si].append(n)
+                      meta[n["cn"]] = n
+
+              def find_country(name):
+                  key = norm_name(name)
+                  if key in by_country:
+                      return key
+                  for cn, n in meta.items():
+                      if key.upper() == n["code"] or key.lower() == n["en"].lower():
+                          return cn
+                  return None
+
+              plan = []  # [(国家cn, 上限)]
+              if rules:
+                  for name, num in rules:
+                      cn = find_country(name)
+                      if cn is None:
+                          print(f"警告：数据中没有找到国家 '{name}'，已跳过")
+                          continue
+                      plan.append((cn, num if num is not None else default_limit))
+              else:
+                  for cn in sorted(by_country, key=lambda c: -sum(len(x) for x in by_country[c])):
+                      plan.append((cn, default_limit))
+
+              lines = []
+              for cn, limit in plan:
+                  chosen = pick_even(by_country[cn], limit)
+                  fl = flag(meta[cn]["code"])
+                  for i, n in enumerate(chosen, 1):
+                      name = f"{fl} {cn}{i}"
+                      lines.append(f"{n['uri']}#{quote(name)}")
+                  print(f"{fl} {cn}: 保留 {len(chosen)} / 可用 {sum(len(x) for x in by_country[cn])}（上限 {limit}）")
+
+              if not lines:
+                  sys.exit("没有生成任何节点，终止（不覆盖旧的 result.txt）")
+              with open(OUT, "w", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n")
+              print(f"完成：共 {len(lines)} 个节点 -> {OUT}")
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 convert.py
+          rm -f convert.py
+
+      - name: 提交到仓库 data 目录
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/socks5.json data/http.json data/https.json data/result.txt
+          if git diff --cached --quiet; then
+            echo "没有变化，无需提交"
+          else
+            git commit -m "update data: $(date -u +'%Y-%m-%d %H:%M UTC')"
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            git push
+          fi
